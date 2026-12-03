@@ -1,5 +1,5 @@
 // Historical coverage: issue #4964 and #4997; PR #5006 and #5012.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { openAIProtocol } from '#/llm/builtin/protocol/openai/index';
 import { openAIResponsesProtocol } from '#/llm/builtin/protocol/openai-responses/index';
@@ -12,6 +12,7 @@ import {
   openAICompletion,
   rawMockResponse,
   runGenerate,
+  sdkReply,
   testModule,
   useAimockServer,
 } from '../harness';
@@ -43,6 +44,138 @@ describe('LLM delta finish boundaries', () => {
       stream: false,
     })).outcome);
     expect(nonStreaming.message.content).toEqual([{ type: 'text', text: 'completed text' }]);
+  });
+
+  it('as a user, I want a finished stream that stays open to settle without losing trailing usage', async () => {
+    vi.useFakeTimers();
+    try {
+      let streamSignal: AbortSignal | undefined;
+      const chunks = (async function* () {
+        yield openAIChunk({ content: 'complete summary' });
+        yield openAIChunk({}, { finishReason: 'stop' });
+        yield {
+          choices: [],
+          usage: { prompt_tokens: 8, completion_tokens: 2 },
+        };
+        await new Promise<void>((resolve) => {
+          streamSignal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      })();
+      let ended = false;
+      const pending = runGenerate(openAIProtocol, {
+        module: testModule(),
+        onEvent: (event) => {
+          if (event.type === 'llm.ended') ended = true;
+        },
+        endpoint: {
+          ...aimockEndpoint('http://example.test'),
+          clientFactory: () => ({
+            chat: {
+              completions: {
+                create: (_params: unknown, options: { signal?: AbortSignal }) => {
+                  streamSignal = options.signal;
+                  return sdkReply(chunks);
+                },
+              },
+            },
+          }),
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(ended).toBe(true);
+      const outcome = doneOutcome((await pending).outcome);
+      expect(outcome.message.content).toEqual([{ type: 'text', text: 'complete summary' }]);
+      expect(outcome.finish).toEqual({ finishReason: 'completed', rawFinishReason: 'stop' });
+      expect(outcome.usage).toMatchObject({ inputOther: 8, output: 2 });
+      expect(streamSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('as a user, I want trailing chunks to use a fixed drain deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      let streamSignal: AbortSignal | undefined;
+      let releaseDrain: () => void = () => {};
+      const drain = new Promise<void>((resolve) => {
+        releaseDrain = () => resolve();
+      });
+      let markDrainStarted: () => void = () => {};
+      const drainStarted = new Promise<void>((resolve) => {
+        markDrainStarted = () => resolve();
+      });
+      let markDrainWaiting: () => void = () => {};
+      const drainWaiting = new Promise<void>((resolve) => {
+        markDrainWaiting = () => resolve();
+      });
+      const chunks = (async function* () {
+        yield openAIChunk({ content: 'complete summary' });
+        yield openAIChunk({}, { finishReason: 'stop' });
+        markDrainStarted();
+        await drain;
+        yield { choices: [] };
+        markDrainWaiting();
+        await new Promise<void>((resolve) => {
+          streamSignal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      })();
+      let ended = false;
+      const pending = runGenerate(openAIProtocol, {
+        module: testModule(),
+        onEvent: (event) => {
+          if (event.type === 'llm.ended') ended = true;
+        },
+        endpoint: {
+          ...aimockEndpoint('http://example.test'),
+          clientFactory: () => ({
+            chat: {
+              completions: {
+                create: (_params: unknown, options: { signal?: AbortSignal }) => {
+                  streamSignal = options.signal;
+                  return sdkReply(chunks);
+                },
+              },
+            },
+          }),
+        },
+      });
+
+      await drainStarted;
+      await vi.advanceTimersByTimeAsync(900);
+      releaseDrain();
+      await drainWaiting;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ended).toBe(true);
+      expect(doneOutcome((await pending).outcome).finish?.finishReason).toBe('completed');
+      expect(streamSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('as a user, I want decoder failures to close the response iterator', async () => {
+    let closed = false;
+    const chunks = (async function* () {
+      try {
+        yield { type: 'response.output_text.delta' };
+      } finally {
+        closed = true;
+      }
+    })();
+    const { outcome } = await runGenerate(openAIResponsesProtocol, {
+      module: testModule(),
+      endpoint: {
+        ...aimockEndpoint('http://example.test'),
+        clientFactory: () => ({
+          responses: { create: () => sdkReply(chunks) },
+        }),
+      },
+    });
+
+    expect(failedOutcome(outcome).error.message).toContain('response.output_text.delta.delta');
+    expect(closed).toBe(true);
   });
 
   it('as a user, I want a provider error frame to preserve partial content and omit synthetic finish events', async () => {

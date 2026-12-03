@@ -1063,11 +1063,12 @@ function collectSummary(
   const hasThinking =
     thinkingEffort !== 'off' ||
     outcome.message.content.some((part) => part.type === 'think');
-  const summary = outcome.message.content
+  const rawSummary = outcome.message.content
     .filter((part) => part.type === 'text')
     .map((part) => part.text)
-    .join('')
-    .trim();
+    .join('');
+  const taggedSummary = /<summary>([\s\S]*?)<\/summary>/i.exec(rawSummary);
+  const summary = (taggedSummary?.[1] ?? rawSummary).trim();
   if (summary.length === 0) {
     throw new APIEmptyResponseError(
       'The compaction response did not contain a non-empty summary.',

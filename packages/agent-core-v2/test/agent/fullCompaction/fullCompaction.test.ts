@@ -2424,6 +2424,128 @@ describe('FullCompaction', () => {
     },
   );
 
+  earlyCompactionTest(
+    'keeps only the summary tag body when the compaction response wraps it in analysis',
+    async ({ agent: ctx, model }) => {
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 600_000);
+      model.lane('compaction').script(
+        say(
+          '<analysis>scratch that must not persist</analysis>\n<summary>Clean compacted summary.</summary>',
+        ),
+      );
+      model.script(say('I can answer after compaction.'));
+      const turnEnded = ctx.untilTurnEnd();
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
+      const events = await turnEnded;
+
+      const compactedText = ctx.compactHistory().map((entry) => entry.text).join('\n');
+      expect(compactedText).toContain('Clean compacted summary.');
+      expect(compactedText).not.toContain('analysis');
+      expect(compactedText).not.toContain('scratch that must not persist');
+      expect(compactedText).not.toContain('<summary>');
+      expect(compactedText).not.toContain('</summary>');
+      expect(model.requests('compaction')).toHaveLength(1);
+      const mainTexts =
+        model.requests('main').at(-1)?.view.messages.map((message) => message.text) ?? [];
+      expect(mainTexts).toEqual(
+        expect.arrayContaining([expect.stringContaining('Clean compacted summary.')]),
+      );
+      const mainText = mainTexts.join('\n');
+      expect(mainText).not.toContain('analysis');
+      expect(mainText).not.toContain('scratch that must not persist');
+      expect(mainText).not.toContain('<summary>');
+      expect(mainText).not.toContain('</summary>');
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: 'turn.ended',
+          args: expect.objectContaining({ turnId: 0, reason: 'completed' }),
+        }),
+      );
+      await ctx.expectResumeMatches();
+    },
+  );
+
+  earlyCompactionTest(
+    'takes the summary body when the summary tag case is mixed and spans lines',
+    async ({ agent: ctx, model }) => {
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 600_000);
+      model.lane('compaction').script(
+        say('<SuMmArY>\n  Mixed case summary body.\n</sUmMaRy>'),
+      );
+      model.script(say('I can answer after compaction.'));
+      const turnEnded = ctx.untilTurnEnd();
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
+      await turnEnded;
+
+      const compactedText = ctx.compactHistory().map((entry) => entry.text).join('\n');
+      expect(compactedText).toContain(
+        `${COMPACTION_SUMMARY_PREFIX}\nMixed case summary body.`,
+      );
+      expect(compactedText).not.toContain('<SuMmArY');
+      expect(compactedText).not.toContain('</sUmMaRy');
+    },
+  );
+
+  earlyCompactionTest(
+    'keeps the whole response when the summary opening tag has no closing tag',
+    async ({ agent: ctx, model }) => {
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 600_000);
+      model.lane('compaction').script(say('<summary>Unpaired opening tag summary.'));
+      model.script(say('I can answer after compaction.'));
+      const turnEnded = ctx.untilTurnEnd();
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
+      await turnEnded;
+
+      const compactedText = ctx.compactHistory().map((entry) => entry.text).join('\n');
+      expect(compactedText).toContain(
+        `${COMPACTION_SUMMARY_PREFIX}\n<summary>Unpaired opening tag summary.`,
+      );
+    },
+  );
+
+  earlyCompactionTest(
+    'keeps the whole response when the summary closing tag has no opening tag',
+    async ({ agent: ctx, model }) => {
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 600_000);
+      model.lane('compaction').script(say('Trailing close tag summary.</summary>'));
+      model.script(say('I can answer after compaction.'));
+      const turnEnded = ctx.untilTurnEnd();
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
+      await turnEnded;
+
+      const compactedText = ctx.compactHistory().map((entry) => entry.text).join('\n');
+      expect(compactedText).toContain(
+        `${COMPACTION_SUMMARY_PREFIX}\nTrailing close tag summary.</summary>`,
+      );
+    },
+  );
+
+  earlyCompactionTest(
+    'retries an empty summary tag body instead of accepting it',
+    async ({ agent: ctx, model }) => {
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 600_000);
+      model.lane('compaction').script(
+        say('<summary> </summary>'),
+        say('Recovered tagged summary.'),
+      );
+      model.script(say('I can answer after compaction.'));
+      const turnEnded = ctx.untilTurnEnd();
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
+      await turnEnded;
+
+      expect(model.requests('compaction')).toHaveLength(2);
+      const compactedText = ctx.compactHistory().map((entry) => entry.text).join('\n');
+      expect(compactedText).toContain('Recovered tagged summary.');
+      expect(compactedText).not.toContain('<summary>');
+      expect(compactedText).not.toContain('</summary>');
+    },
+  );
+
   it('keeps a deferred system reminder behind an unresolved tool exchange across compaction', async () => {
     const ctx = testAgent();
     ctx.configure({

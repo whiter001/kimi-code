@@ -9,8 +9,11 @@ import type {
   LlmRemoteErrorMessage,
   LlmTiming,
 } from '#/llm/response';
+import { withAbort } from '#/utils/abort';
 import { clock } from '#/utils/clock';
 import { log } from '#/utils/log';
+
+const STREAM_FINISH_DRAIN_TIMEOUT_MS = 1_000;
 
 export type LlmGenerateEvent = Exclude<LlmDeltaEvent, { readonly type: 'llm.delta.tool_call_end' }> | LlmNoticeEvent;
 
@@ -48,6 +51,7 @@ function remoteErrorOf(
 
 interface EventSink extends DecodeSink {
   readonly failure: () => LlmGenerateFailure | undefined;
+  readonly isFinished: () => boolean;
 }
 
 interface AttemptClock {
@@ -121,6 +125,7 @@ function createEventSink(
   const { onEvent, onToolCallEnd } = control;
   let messageId: string | undefined;
   let failure: LlmGenerateFailure | undefined;
+  let finished = false;
   return {
     onDelta: (part) => {
       const arrivedAt = attemptClock.partArrived();
@@ -130,6 +135,7 @@ function createEventSink(
       attemptClock.partConsumed(arrivedAt);
     },
     onFinish: (finish) => {
+      if (finish.finishReason !== null || finish.rawFinishReason !== null) finished = true;
       const event: LlmGenerateEvent = { type: 'llm.delta.finish', finish };
       log.debug({ ...event }, 'llm event');
       onEvent?.(event);
@@ -155,6 +161,7 @@ function createEventSink(
       onToolCallEnd?.(index);
     },
     failure: () => failure,
+    isFinished: () => finished,
   };
 }
 
@@ -207,6 +214,7 @@ export async function generate(
     return failure;
   }
   let streamStarted = false;
+  const attemptScope = withAbort(signal);
   try {
     const endpoint = await resolveEndpoint(request.endpoint);
     const clientFactory = request.endpoint?.clientFactory;
@@ -217,16 +225,70 @@ export async function generate(
     const sink = createEventSink({ onEvent, onToolCallEnd }, attemptClock);
     attemptClock.sent();
     const chunks = stream
-      ? receive(request, await base.sendStream(client, encodedRequest, signal), onEvent)
-      : base.replay(receive(request, await base.send(client, encodedRequest, signal), onEvent));
+      ? receive(request, await base.sendStream(client, encodedRequest, attemptScope.signal), onEvent)
+      : base.replay(receive(request, await base.send(client, encodedRequest, attemptScope.signal), onEvent));
     streamStarted = stream;
     const decoder = base.decoder(module, sink);
-    for await (const chunk of chunks) {
-      decoder.push(chunk);
-      const failure = sink.failure();
-      if (failure !== undefined) {
-        emitTiming();
-        return failure;
+    const iterator: AsyncIterator<unknown> = stream
+      ? (chunks as AsyncIterable<unknown>)[Symbol.asyncIterator]()
+      : (async function* () {
+          yield* chunks as Iterable<unknown>;
+        })();
+    let drainDeadline: number | undefined;
+    let completed = false;
+    let drainAborted = false;
+    try {
+      while (true) {
+        const next = iterator.next();
+        let result;
+        if (drainDeadline === undefined) {
+          result = await next;
+        } else {
+          const deadline = drainDeadline;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            result = await Promise.race([
+              next,
+              new Promise<undefined>((resolve) => {
+                timer = setTimeout(
+                  () => resolve(undefined),
+                  Math.max(0, deadline - clock()),
+                );
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (result === undefined) {
+            drainAborted = true;
+            void next.catch(() => {});
+            attemptScope.abort();
+            break;
+          }
+        }
+        if (result.done) {
+          completed = true;
+          break;
+        }
+        decoder.push(result.value);
+        const failure = sink.failure();
+        if (failure !== undefined) {
+          emitTiming();
+          return failure;
+        }
+        if (drainDeadline === undefined && sink.isFinished()) {
+          drainDeadline = clock() + STREAM_FINISH_DRAIN_TIMEOUT_MS;
+        }
+      }
+    } finally {
+      if (!completed) {
+        if (drainAborted) {
+          void iterator.return?.(undefined)?.catch(() => {});
+        } else {
+          try {
+            await iterator.return?.(undefined);
+          } catch {}
+        }
       }
     }
     decoder.end();
